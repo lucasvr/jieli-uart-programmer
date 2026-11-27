@@ -6,6 +6,7 @@
 use crate::boot::BootParams;
 use crate::find::UsbSerial;
 use crate::jieli_image::crc8;
+use crate::line::{Line, hex};
 use eyre::{Result, WrapErr, bail, ensure};
 use serialport::SerialPort;
 use std::io::{ErrorKind, Read, Write};
@@ -209,8 +210,10 @@ impl Dongle {
         };
         Ok(result)
     }
+}
 
-    pub fn set_baud(&mut self, baud: u32) -> Result<()> {
+impl Line for Dongle {
+    fn set_baud(&mut self, baud: u32) -> Result<()> {
         if baud == self.line_baud {
             return Ok(());
         }
@@ -220,15 +223,13 @@ impl Dongle {
         Ok(())
     }
 
-    /// Discards data received on the line.
-    pub fn flush(&mut self) -> Result<()> {
+    fn flush(&mut self) -> Result<()> {
         self.call(b'F', &[], Duration::from_millis(500))?;
         self.port.clear(serialport::ClearBuffer::Input)?;
         Ok(())
     }
 
-    /// Writes to the line and waits until the bytes are sent.
-    pub fn write(&mut self, data: &[u8]) -> Result<()> {
+    fn write(&mut self, data: &[u8]) -> Result<()> {
         if self.verbose {
             eprintln!("[tx {:4}] {}", data.len(), hex(data));
         }
@@ -240,8 +241,7 @@ impl Dongle {
         Ok(())
     }
 
-    /// Reads up to `max` bytes, waiting at most `timeout` for the first.
-    pub fn read(&mut self, max: usize, timeout: Duration) -> Result<Vec<u8>> {
+    fn read(&mut self, max: usize, timeout: Duration) -> Result<Vec<u8>> {
         let mut p = (max.min(MAX_PAYLOAD) as u16).to_le_bytes().to_vec();
         p.extend_from_slice(&(timeout.as_millis().min(60_000) as u16).to_le_bytes());
         let (ty, r) = self.call(b'R', &p, timeout + Duration::from_secs(1))?;
@@ -252,32 +252,8 @@ impl Dongle {
         Ok(r)
     }
 
-    /// Reads into `buf` until it is full or `timeout` expires. Returns the
-    /// number of bytes read.
-    pub fn read_exact(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize> {
-        let deadline = Instant::now() + timeout;
-        let mut got = 0;
-        while got < buf.len() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            let chunk = self.read(buf.len() - got, left.min(Duration::from_millis(500)))?;
-            buf[got..got + chunk.len()].copy_from_slice(&chunk);
-            got += chunk.len();
-        }
-        Ok(got)
+    fn console_mode(&mut self, baud: u32) -> Result<()> {
+        self.power(true)?;
+        self.set_baud(baud)
     }
-
-    pub fn verbose(&self) -> bool {
-        self.verbose
-    }
-}
-
-fn hex(data: &[u8]) -> String {
-    let mut s: String = data.iter().take(48).map(|b| format!("{b:02x} ")).collect();
-    if data.len() > 48 {
-        s.push_str("...");
-    }
-    s
 }

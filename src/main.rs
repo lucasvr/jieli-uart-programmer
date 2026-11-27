@@ -5,6 +5,8 @@ use dongle::{Dongle, Driver};
 use eyre::{Result, ensure, eyre};
 use flash::{Flash, Progress};
 use jieli_image::{FlashImage, Packer, Uboot};
+use jl::Updater;
+use line::Line;
 use link::Link;
 use power::Psu;
 use std::path::PathBuf;
@@ -16,13 +18,16 @@ mod dongle;
 mod find;
 mod flash;
 mod jieli_image;
+mod jl;
+mod line;
 mod link;
 mod power;
 
 /// Flashes JieLi SH55 chips (AD15N, AD152A4) through their UART boot ROM.
 ///
-/// Requires the jieli-programmer dongle (ESP32-C6) wired to PB9, a DPS150
-/// power supply.
+/// Requires a programmer wired to PB9: either JieLi's USB updater (DIP switch
+/// 7 on), or the jieli-programmer dongle (ESP32-C6) with a DPS150 power
+/// supply.
 #[derive(Parser, Debug)]
 #[command(version, about, long_about)]
 struct Cli {
@@ -52,7 +57,15 @@ enum Command {
 
 #[derive(Args, Debug)]
 struct Hardware {
-    /// Dongle serial port [default: found by USB id].
+    /// Programmer to use.
+    #[arg(long, value_enum, default_value_t = Programmer::Auto)]
+    programmer: Programmer,
+
+    /// COM port of the JL updater's Windows driver [default: direct USB].
+    #[arg(long, env = "JIELI_JL_PORT")]
+    jl_port: Option<String>,
+
+    /// ESP32-C6 dongle serial port [default: found by USB id].
     #[arg(long, env = "JIELI_DONGLE")]
     dongle: Option<String>,
 
@@ -60,7 +73,7 @@ struct Hardware {
     #[arg(long, env = "JIELI_PSU")]
     psu: Option<String>,
 
-    /// Seconds to keep the supply off before booting.
+    /// Seconds to keep the DPS150 off before booting.
     #[arg(long, default_value_t = 8)]
     off_secs: u64,
 
@@ -166,6 +179,17 @@ struct PowerArgs {
     off_secs: u64,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq)]
+enum Programmer {
+    /// The JL updater if --jl-port is given or one is plugged in, otherwise
+    /// the ESP32-C6 dongle. --dongle or --psu select the dongle.
+    Auto,
+    /// JieLi's Forced Upgrade Tool 4.0.
+    Jl,
+    /// The jieli-programmer ESP32-C6 dongle and a DPS150.
+    Esp32,
+}
+
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
 enum PowerState {
     On,
@@ -181,10 +205,19 @@ fn parse_num(s: &str) -> Result<u32, String> {
     r.map_err(|e| e.to_string())
 }
 
-/// The hardware setup: dongle and power supply.
+enum Hw {
+    /// The JL updater, over USB or through its COM port.
+    Jl {
+        port: Option<String>,
+    },
+    Esp32 {
+        dongle: String,
+        psu: Psu,
+    },
+}
+
 struct Board {
-    dongle: String,
-    psu: Psu,
+    hw: Hw,
     boot: BootParams,
     off: Duration,
     attempts: usize,
@@ -192,19 +225,29 @@ struct Board {
 }
 
 impl Board {
-    fn new(hw: Hardware) -> Result<Self> {
+    fn new(args: Hardware) -> Result<Self> {
+        let jl = match args.programmer {
+            Programmer::Auto => {
+                args.jl_port.is_some()
+                    || (args.dongle.is_none() && args.psu.is_none() && Updater::present())
+            }
+            p => p == Programmer::Jl,
+        };
+        let hw = if jl {
+            Hw::Jl { port: args.jl_port }
+        } else {
+            Hw::Esp32 {
+                dongle: Dongle::USB.find(args.dongle)?,
+                psu: Psu::new(Psu::USB.find(args.psu)?)?,
+            }
+        };
         Ok(Self {
-            dongle: Dongle::USB.find(hw.dongle)?,
-            psu: Psu::new(Psu::USB.find(hw.psu)?)?,
+            hw,
             boot: BootParams::default(),
-            off: Duration::from_secs(hw.off_secs),
-            attempts: hw.attempts.max(1),
-            verbose: hw.verbose,
+            off: Duration::from_secs(args.off_secs),
+            attempts: args.attempts.max(1),
+            verbose: args.verbose,
         })
-    }
-
-    fn open_dongle(&self) -> Result<Dongle> {
-        Dongle::open(&self.dongle, self.verbose)
     }
 
     /// Power-cycles the chip into the loader and opens the flash.
@@ -212,19 +255,56 @@ impl Board {
         let loader = Loader::parse(LOADER)?;
         eprintln!("loader {} ({} bytes)", loader.version, loader.image.len());
         let header = loader.header(&self.boot);
-        let mut d = self.open_dongle()?;
+        let line: Box<dyn Line> = match &self.hw {
+            Hw::Jl { port } => Box::new(self.boot_jl(port.as_deref(), &header, &loader.image)?),
+            Hw::Esp32 { dongle, psu } => {
+                let mut d = Dongle::open(dongle, self.verbose)?;
+                self.boot_esp32(&mut d, psu, &header, &loader.image)?;
+                Box::new(d)
+            }
+        };
+        Flash::open(Link::new(line, self.verbose, Duration::from_secs(3)))
+    }
+
+    /// Opens the updater afresh for each attempt, since opening it over USB
+    /// resets it. The updater sometimes restarts itself after a failed
+    /// attempt, so errors only end the loop when no updater is present.
+    fn boot_jl(&self, port: Option<&str>, header: &[u8], image: &[u8]) -> Result<Updater> {
+        for attempt in 1..=self.attempts {
+            eprintln!("attempt {attempt}: power-cycling the chip");
+            let r = Updater::open(port, self.verbose)
+                .and_then(|mut u| Ok(u.boot(&self.boot, header, image)?.then_some(u)));
+            match r {
+                Ok(Some(u)) => {
+                    eprintln!("loader running at {} baud", self.boot.loader_baud);
+                    return Ok(u);
+                }
+                Ok(None) => eprintln!("attempt {attempt}: no answer from the ROM"),
+                Err(e) if port.is_none() && !Updater::present() => return Err(e),
+                Err(e) => {
+                    eprintln!("attempt {attempt}: {e:#}");
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+        }
+        Err(eyre!(
+            "the loader did not start after {} attempts",
+            self.attempts
+        ))
+    }
+
+    fn boot_esp32(&self, d: &mut Dongle, psu: &Psu, header: &[u8], image: &[u8]) -> Result<()> {
         d.set_baud(self.boot.rom_baud)?;
         for attempt in 1..=self.attempts {
             eprintln!("attempt {attempt}: power-cycling the chip");
-            let cycle = self.psu.cycle_later(self.off);
-            let r = d.boot(&self.boot, &header, &loader.image)?;
+            let cycle = psu.cycle_later(self.off);
+            let r = d.boot(&self.boot, header, image)?;
             cycle.join().map_err(|_| eyre!("power thread panicked"))??;
             match (r.status, r.stage) {
                 (0, 2) => {
                     eprintln!("loader running at {} baud", r.loader_baud);
                     d.set_driver(Driver::Uart)?;
-                    let flash = Flash::open(Link::new(d, Duration::from_secs(3)))?;
-                    return Ok(flash);
+                    return Ok(());
                 }
                 (1, _) => eprintln!("attempt {attempt}: the supply never went off"),
                 (2, _) => eprintln!("attempt {attempt}: the supply never came back"),
@@ -238,6 +318,32 @@ impl Board {
             "the loader did not start after {} attempts",
             self.attempts
         ))
+    }
+
+    /// Restarts the chip and copies its console to stdout. `line` is the
+    /// open programmer, if any.
+    fn console(&self, line: Option<Box<dyn Line>>, baud: u32, secs: Option<f64>) -> Result<()> {
+        match &self.hw {
+            Hw::Jl { .. } => {
+                // The updater cannot power-cycle the chip without sending the
+                // key, so boot the loader, which starts the app from flash
+                // after about 9 s without commands.
+                let line = match line {
+                    Some(line) => line,
+                    None => self.connect()?.into_line(),
+                };
+                Console::new(line).run(baud, secs, |_| Ok(()))
+            }
+            Hw::Esp32 { dongle, psu } => {
+                let line = match line {
+                    Some(line) => line,
+                    None => Box::new(Dongle::open(dongle, self.verbose)?),
+                };
+                Console::new(line).run(baud, secs, |l| {
+                    psu.cycle_with(Duration::from_secs(6), || l.flush())
+                })
+            }
+        }
     }
 
     /// Writes a packed app, or a raw image at `addr`.
@@ -291,12 +397,12 @@ fn main() -> Result<()> {
         }
         Command::Console(args) => {
             let board = Board::new(args.hw)?;
-            Console::new(board.open_dongle()?).run(&board.psu, args.baud, args.secs)?;
+            board.console(None, args.baud, args.secs)?;
         }
         Command::Run(args) => {
             let board = Board::new(args.hw)?;
-            let dongle = board.write(&args.image, None)?.into_dongle();
-            Console::new(dongle).run(&board.psu, args.baud, None)?;
+            let line = board.write(&args.image, None)?.into_line();
+            board.console(Some(line), args.baud, None)?;
         }
         Command::Pack(args) => {
             let packer = Packer {

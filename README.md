@@ -5,6 +5,8 @@ on PB9. The binary is called `jieli-uart`.
 
 ## What you need
 
+Either JieLi's USB updater (see below), or:
+
 - An ESP32-C6-DevKitC-1 running the `jieli-programmer` firmware, connected to the host through
   its port labelled **USB**.
 - A DPS150 bench supply powering the chip at 4.0 V, controlled from the host. `dps150tool` must
@@ -47,6 +49,27 @@ is needed.
 
 Check the wiring with the chip powered off, since a running app drives PB9.
 
+## JieLi's USB updater
+
+JieLi's Forced Upgrade Tool 4.0 ("JL USB Updater") replaces both the dongle and the supply: it
+powers the chip, sends the key and bridges PB9. Turn its DIP switch 7 on and re-plug it. Wire its
+TX pin to PB9 and its GND to the chip's ground, and power the board from its target-side (样机端)
+USB port.
+
+`jieli-uart` uses the updater whenever one is plugged in (USB `1544:464b`). `--programmer esp32`,
+`--dongle` or `--psu` select the dongle instead. On Linux, the user needs access to the device, for
+example through a udev rule.
+
+On Windows, JieLi's driver is bound to the updater. Install JieLi's virtual serial port drivers
+(`jlvirtualdrivers`), bind the "JLVirtualJtagSerial" port to the updater in their SerialConfig app,
+and pass the port with `--jl-port COM6` (or `JIELI_JL_PORT`).
+
+The updater supports every command, tested on Linux over USB; `info`, `read` and `write` are also
+tested on Windows through the COM port. Over USB, each boot attempt resets the updater, because its
+own power cycle is too short to reset the chip reliably. The updater cannot restart the chip without
+sending the key, so `console` boots the loader and waits about 9 s for it to start the app. macOS is
+untested.
+
 ## Usage
 
 ```
@@ -64,9 +87,10 @@ jieli-uart power cycle                # on, off or cycle the supply
 with the SDK's `uboot.boot`, and scramble it with the chip's flash key. Use `write --raw --addr
 <addr>` to write a file to flash unmodified, for example to restore a backup at address 0.
 
-Each command that talks to the chip power-cycles it with the DPS150. The dongle then sends the
-key and pushes the RAM loader, and the flash is accessed through the loader at 100 kbaud. If the
-loader does not start, `--attempts` and `--off-secs` control the retries.
+Each command that talks to the chip power-cycles it, with the DPS150 or the updater. The
+programmer then sends the key and pushes the RAM loader, and the flash is accessed through the
+loader at 100 kbaud. If the loader does not start, `--attempts` controls the retries, and
+`--off-secs` sets how long the DPS150 stays off.
 
 ## License
 

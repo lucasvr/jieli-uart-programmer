@@ -16,6 +16,7 @@ color-eyre = "0.6"
 eyre = "0.6"
 fs-err = { version = "3.3.0", features = ["expose_original_error"] }
 glob = "0.3.3"
+nusb = "0.2.9"
 serialport = { version = "=4.7.3", default-features = false, features = ["usbportinfo-interface"] }
 
 [target.'cfg(unix)'.dependencies]

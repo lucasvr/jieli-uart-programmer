@@ -6,8 +6,8 @@
 //! follows as `[crc16][~crc16][data]`. After the key swap, all frames are
 //! scrambled with CrcDecode. Multi-byte fields are big-endian.
 
-use crate::dongle::Dongle;
 use crate::jieli_image::{CrcDecode, XorShift, crc16};
+use crate::line::Line;
 use eyre::{Result, ensure};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -70,7 +70,8 @@ impl Reply {
 }
 
 pub struct Link {
-    dongle: Dongle,
+    line: Box<dyn Line>,
+    verbose: bool,
     cipher: Option<CrcDecode>,
     rng: XorShift,
     retries: usize,
@@ -78,9 +79,10 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn new(dongle: Dongle, timeout: Duration) -> Self {
+    pub fn new(line: Box<dyn Line>, verbose: bool, timeout: Duration) -> Self {
         Self {
-            dongle,
+            line,
+            verbose,
             cipher: None,
             rng: XorShift::new(
                 SystemTime::now()
@@ -92,8 +94,8 @@ impl Link {
         }
     }
 
-    pub fn into_dongle(self) -> Dongle {
-        self.dongle
+    pub fn into_line(self) -> Box<dyn Line> {
+        self.line
     }
 
     fn scramble(&self, data: &mut [u8]) {
@@ -123,7 +125,7 @@ impl Link {
                 ensure!(!left.is_zero(), "timeout waiting for a {need}-byte frame");
                 let mut tmp = vec![0u8; need - buf.len()];
                 let n = self
-                    .dongle
+                    .line
                     .read_exact(&mut tmp, left.min(Duration::from_millis(200)))?;
                 buf.extend_from_slice(&tmp[..n]);
             }
@@ -143,7 +145,7 @@ impl Link {
 
     fn read_raw(&mut self, n: usize) -> Result<Vec<u8>> {
         let mut buf = vec![0u8; n];
-        let got = self.dongle.read_exact(&mut buf, self.timeout)?;
+        let got = self.line.read_exact(&mut buf, self.timeout)?;
         ensure!(got == n, "timeout waiting for {n} bytes");
         self.scramble(&mut buf);
         Ok(buf)
@@ -152,8 +154,8 @@ impl Link {
     fn exchange(&mut self, cmd: &Command, data: &[u8], bulk: Bulk) -> Result<(Reply, Vec<u8>)> {
         let mut f = self.frame(cmd.0);
         f.extend_from_slice(data);
-        self.dongle.flush()?;
-        self.dongle.write(&f)?;
+        self.line.flush()?;
+        self.line.write(&f)?;
         let r = self.read_frame(16)?;
         let payload: [u8; 16] = r[4..20].try_into().unwrap();
         ensure!(
@@ -189,13 +191,13 @@ impl Link {
             match self.exchange(&cmd, data, bulk) {
                 Ok(r) => return Ok(r),
                 Err(e) => {
-                    if self.dongle.verbose() {
+                    if self.verbose {
                         eprintln!("[link] opcode {:#04x} attempt {attempt}: {e}", cmd.op());
                     }
                     last = Some(e);
                     if !data.is_empty() {
                         // Send padding to resynchronise the loader, as the vendor tool does.
-                        self.dongle.write(&[0u8; 10])?;
+                        self.line.write(&[0u8; 10])?;
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
@@ -217,8 +219,8 @@ impl Link {
         self.cipher = None;
         // The key is derived from the CRCs of the raw frames.
         let f = self.frame(cmd.0);
-        self.dongle.flush()?;
-        self.dongle.write(&f)?;
+        self.line.flush()?;
+        self.line.write(&f)?;
         let r = self.read_frame(16)?;
         ensure!(
             r[4..6] == cmd.0[..2],
