@@ -1,7 +1,7 @@
 //! Flash operations over the loader link.
 
-use crate::dongle::Dongle;
 use crate::jieli_image::{crc16, flash_key};
+use crate::line::Line;
 use crate::link::Link;
 use eyre::{Result, ensure};
 use std::io::Write as _;
@@ -85,8 +85,8 @@ impl Flash {
         Ok(Self { link, info })
     }
 
-    pub fn into_dongle(self) -> Dongle {
-        self.link.into_dongle()
+    pub fn into_line(self) -> Box<dyn Line> {
+        self.link.into_line()
     }
 
     fn chunk(&self) -> u32 {

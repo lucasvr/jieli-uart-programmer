@@ -10,7 +10,7 @@ pub const LOADER: &[u8] = include_bytes!("../vendor/fw-AD15N/sh55loader.uart");
 /// The second-stage bootloader from JieLi's AD15N SDK.
 pub const UBOOT: &[u8] = include_bytes!("../vendor/fw-AD15N/uboot.boot");
 
-/// RAM loader that the dongle sends to the boot ROM.
+/// RAM loader that the programmer sends to the boot ROM.
 pub struct Loader {
     /// Loader code followed by the key blob.
     pub image: Vec<u8>,
